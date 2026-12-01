@@ -22,7 +22,7 @@ A tactical **Alliance War (AW)** planner for **Marvel Contest of Champions** bui
 
 ### 🎯 Full Manual Control
 - **Auto-managed Team Slots:** Manually assigning a champion to a fight automatically adds them to an open team slot (or warns you if all 3 slots are already full).
-- **Editable Mini-Bosses, Sub-Bosses & Final Boss:** Automatically assigns island counters (respecting the max 1 island fight per summoner rule) while letting you reassign any boss node to any player and champion—or leave it unassigned.
+- **Editable Mini-Bosses, Sub-Bosses & Final Boss:** Automatically assigns island counters (respecting max 1 fight per Mini-Boss group A/B/C and Boss Left/Right flank rules) while letting you reassign any boss node to any player and champion—or leave it unassigned.
 - **Uncovered Fights Filter:** Highlights and isolates only nodes without a covered attacker so gaps can be resolved quickly.
 
 ### 💾 Saved Wars

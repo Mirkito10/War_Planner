@@ -166,7 +166,7 @@ const LANG = {
     noTeamCounter: 'Sin counter en el equipo',
     cerebroSuggestionsNote: 'Sugerencias de CereBro (ningún invocador lo tiene asignado):',
     assignedTo: 'Asignado a',
-    islandFightLimitNote: 'Máx. 1 pelea en islas por invocador',
+    islandFightLimitNote: 'Máx. 1 pelea por grupo de islas (A, B o C) por invocador',
     bossPathTaken: 'Camino del Jefe',
     selectSection1: 'Sección 1:',
     selectSection2: 'Sección 2:',
@@ -218,10 +218,10 @@ const LANG = {
     removeFromReserve: 'Quitar nodo de Reserva',
     delegatedToReserve: 'Asignado a Reserva',
     returnFromReserve: 'Devolver a este camino',
-    alreadyAssignedIslandBadge: '⚠️ Ya en isla',
+    alreadyAssignedIslandBadge: '⚠️ Ya en grupo',
     alreadyAssignedFlankBadge: '⚠️ En lado contrario',
-    confirmReplaceIsland: 'ya está asignado a la isla',
-    islandLimitRule: 'En las islas de mini-jefes cada jugador solo puede tomar 1 pelea.',
+    confirmReplaceIsland: 'ya está asignado en el Grupo',
+    islandLimitRule: 'En cada grupo de mini-jefes (A, B o C) un jugador solo puede tomar 1 pelea.',
     confirmMovePrompt: '¿Quieres reemplazar esa asignación y moverlo al nodo',
     confirmReplaceBossFlank: 'ya está asignado al lado contrario en la isla del Jefe',
     bossFlankRule: 'En la isla final solo se puede ir por Izquierda (N46, N48) o por Derecha (N47, N49) y luego al Jefe (N50).'
@@ -380,7 +380,7 @@ const LANG = {
     noTeamCounter: 'No counter in team',
     cerebroSuggestionsNote: 'CereBro suggestions (not assigned to any summoner):',
     assignedTo: 'Assigned to',
-    islandFightLimitNote: 'Max 1 island fight per summoner',
+    islandFightLimitNote: 'Max 1 fight per mini-boss group (A, B, or C) per summoner',
     bossPathTaken: 'Boss Path',
     selectSection1: 'Section 1:',
     selectSection2: 'Section 2:',
@@ -432,10 +432,10 @@ const LANG = {
     removeFromReserve: 'Remove node from Backup',
     delegatedToReserve: 'Assigned to Backup',
     returnFromReserve: 'Return to this path',
-    alreadyAssignedIslandBadge: '⚠️ Already on island',
+    alreadyAssignedIslandBadge: '⚠️ Already in group',
     alreadyAssignedFlankBadge: '⚠️ On opposite flank',
-    confirmReplaceIsland: 'is already assigned to island',
-    islandLimitRule: 'Each summoner can only take 1 fight across Mini-Boss Islands.',
+    confirmReplaceIsland: 'is already assigned in Group',
+    islandLimitRule: 'Each summoner can only take 1 fight per Mini-Boss group (A, B, or C).',
     confirmMovePrompt: 'Do you want to replace that assignment and move them to node',
     confirmReplaceBossFlank: 'is already assigned to the opposite Boss flank',
     bossFlankRule: 'On the Final Boss island, a summoner can only take Left (N46, N48) or Right (N47, N49), then Final Boss (N50).'
@@ -2360,7 +2360,17 @@ function renderReserveCardInPlan(bossMaps = null) {
     </article>`;
 }
 
-// ─── BOSS RECOMMENDATIONS (MAXIMUM BIPARTITE MATCHING FOR ISLANDS + BOSSES) ───
+const MINI_ISLAND_GROUPS = [
+  { id: 'A', nodes: [37, 38, 39] },
+  { id: 'B', nodes: [40, 41, 42] },
+  { id: 'C', nodes: [43, 44, 45] }
+];
+
+function getMiniIslandGroup(node) {
+  return MINI_ISLAND_GROUPS.find(g => g.nodes.includes(node)) || null;
+}
+
+// ─── BOSS RECOMMENDATIONS (PER-GROUP BIPARTITE MATCHING FOR ISLANDS A/B/C + BOSS FLANKS) ───
 function computeBossAssignments() {
   const areas = getAreas();
   const islandAssignments = new Map();
@@ -2392,9 +2402,10 @@ function computeBossAssignments() {
   const allIslandNodes = [37, 38, 39, 40, 41, 42, 43, 44, 45];
   const allBossNodes = [46, 47, 48, 49, 50];
   const manualDisabled = new Set();
-  const lockedIslandPlayerKeys = new Set();
+  const lockedByGroup = { A: new Set(), B: new Set(), C: new Set() };
+  const playerIslandLoad = new Map(); // playerKey -> count across A/B/C for gentle tie-breaking
 
-  // 1. Apply explicit manual overrides FIRST so auto-matching respects them
+  // 1. Apply explicit manual overrides FIRST so auto-matching respects them per group
   if (customState.islandOverrides) {
     Object.entries(customState.islandOverrides).forEach(([nodeStr, override]) => {
       const nodeNum = parseInt(nodeStr, 10);
@@ -2415,76 +2426,84 @@ function computeBossAssignments() {
           manual: true
         });
         if (isMiniNode && override.routeId !== undefined && override.routeId !== null) {
-          lockedIslandPlayerKeys.add(String(override.routeId));
+          const grp = getMiniIslandGroup(nodeNum);
+          const pk = String(override.routeId);
+          if (grp) lockedByGroup[grp.id].add(pk);
+          playerIslandLoad.set(pk, (playerIslandLoad.get(pk) || 0) + 1);
         }
       }
     });
   }
 
-  // 2. Mini-boss islands (37..45): Maximum Bipartite Matching (max 1 island fight per summoner)
-  const islandCandidates = new Map();
-  allIslandNodes.forEach(node => {
-    if (islandAssignments.has(node) || manualDisabled.has(node)) return;
-    const f = getFightData(node);
-    if (!f.defender) return;
-    const bestPerPlayer = new Map();
-    pTeams.forEach(p => {
-      if (lockedIslandPlayerKeys.has(p.key)) return;
-      p.team.forEach(att => {
-        const cm = f.counters.find(c => c.name.toLowerCase() === att.toLowerCase());
-        if (cm) {
-          const score = 1000 + (cm.fights || 1) * 10 + (p.isCustom ? 5 : 0);
-          const prev = bestPerPlayer.get(p.key);
-          if (!prev || score > prev.score) {
-            bestPerPlayer.set(p.key, {
-              player: p.playerName,
-              routeId: p.routeId,
-              playerKey: p.key,
-              attacker: att,
-              champ: findChampion(att),
-              fights: cm.fights || 1,
-              score
-            });
+  // 2. Mini-boss islands (A: 37..39, B: 40..42, C: 43..45):
+  // Max 1 fight per summoner WITHIN EACH GROUP independently (players CAN take 1 in A + 1 in B + 1 in C)
+  MINI_ISLAND_GROUPS.forEach(group => {
+    const lockedSet = lockedByGroup[group.id];
+    const groupCandidates = new Map();
+
+    group.nodes.forEach(node => {
+      if (islandAssignments.has(node) || manualDisabled.has(node)) return;
+      const f = getFightData(node);
+      if (!f.defender) return;
+      const bestPerPlayer = new Map();
+      pTeams.forEach(p => {
+        if (lockedSet.has(p.key)) return;
+        const loadPenalty = (playerIslandLoad.get(p.key) || 0) * 2;
+        p.team.forEach(att => {
+          const cm = f.counters.find(c => c.name.toLowerCase() === att.toLowerCase());
+          if (cm) {
+            const score = 1000 + (cm.fights || 1) * 10 + (p.isCustom ? 5 : 0) - loadPenalty;
+            const prev = bestPerPlayer.get(p.key);
+            if (!prev || score > prev.score) {
+              bestPerPlayer.set(p.key, {
+                player: p.playerName,
+                routeId: p.routeId,
+                playerKey: p.key,
+                attacker: att,
+                champ: findChampion(att),
+                fights: cm.fights || 1,
+                score
+              });
+            }
           }
-        }
+        });
       });
+      const cands = Array.from(bestPerPlayer.values()).sort((a, b) => b.score - a.score);
+      if (cands.length) groupCandidates.set(node, cands);
     });
-    const cands = Array.from(bestPerPlayer.values()).sort((a, b) => b.score - a.score);
-    if (cands.length) islandCandidates.set(node, cands);
-  });
 
-  // Order nodes by fewest available players first, then highest best score
-  const openIslandNodes = Array.from(islandCandidates.keys()).sort((a, b) => {
-    const ca = islandCandidates.get(a);
-    const cb = islandCandidates.get(b);
-    return (ca.length - cb.length) || (cb[0].score - ca[0].score);
-  });
+    const openGroupNodes = Array.from(groupCandidates.keys()).sort((a, b) => {
+      const ca = groupCandidates.get(a);
+      const cb = groupCandidates.get(b);
+      return (ca.length - cb.length) || (cb[0].score - ca[0].score);
+    });
 
-  // Kuhn's augmenting path algorithm guarantees maximum number of covered island nodes
-  const matchPlayerToNode = new Map(); // playerKey -> node
-  const matchNodeToCand = new Map();   // node -> cand
+    const matchPlayerToNode = new Map();
+    const matchNodeToCand = new Map();
 
-  function tryAugment(node, visitedPlayers) {
-    const cands = islandCandidates.get(node) || [];
-    for (const cand of cands) {
-      if (visitedPlayers.has(cand.playerKey)) continue;
-      visitedPlayers.add(cand.playerKey);
-      const prevNode = matchPlayerToNode.get(cand.playerKey);
-      if (prevNode === undefined || tryAugment(prevNode, visitedPlayers)) {
-        matchPlayerToNode.set(cand.playerKey, node);
-        matchNodeToCand.set(node, cand);
-        return true;
+    function tryAugment(node, visitedPlayers) {
+      const cands = groupCandidates.get(node) || [];
+      for (const cand of cands) {
+        if (visitedPlayers.has(cand.playerKey)) continue;
+        visitedPlayers.add(cand.playerKey);
+        const prevNode = matchPlayerToNode.get(cand.playerKey);
+        if (prevNode === undefined || tryAugment(prevNode, visitedPlayers)) {
+          matchPlayerToNode.set(cand.playerKey, node);
+          matchNodeToCand.set(node, cand);
+          return true;
+        }
       }
+      return false;
     }
-    return false;
-  }
 
-  openIslandNodes.forEach(node => {
-    tryAugment(node, new Set());
-  });
+    openGroupNodes.forEach(node => {
+      tryAugment(node, new Set());
+    });
 
-  matchNodeToCand.forEach((cand, node) => {
-    islandAssignments.set(node, cand);
+    matchNodeToCand.forEach((cand, node) => {
+      islandAssignments.set(node, cand);
+      playerIslandLoad.set(cand.playerKey, (playerIslandLoad.get(cand.playerKey) || 0) + 1);
+    });
   });
 
   // 3. Boss Island (46..50): respect Left (46, 48) vs Right (47, 49) flank restriction per player; Boss 50 open to both
@@ -2694,7 +2713,7 @@ function openBossAssignModal(node) {
   }
 
   const { islandAssignments, bossAssignments } = computeBossAssignments();
-  const isIslandNode = node >= 37 && node <= 45;
+  const miniGroup = getMiniIslandGroup(node);
   const isLeftFlank = node === 46 || node === 48;
   const isRightFlank = node === 47 || node === 49;
   const oppositeFlankNodes = isLeftFlank ? [47, 49] : (isRightFlank ? [46, 48] : []);
@@ -2706,15 +2725,17 @@ function openBossAssignModal(node) {
     const pKey = String(p.routeId);
     const isPlayerSelected = currentOverride && String(currentOverride.routeId) === pKey;
 
-    // Detect restriction conflicts to warn user right in the modal
+    // Detect restriction conflicts (per mini-boss group A/B/C, or opposite boss flank)
     let conflictBadgeHtml = '';
-    if (isIslandNode) {
-      let existingIsland = null;
-      islandAssignments.forEach((a, n) => {
-        if (n !== node && String(a.routeId) === pKey) existingIsland = n;
+    if (miniGroup) {
+      let existingInGroup = null;
+      miniGroup.nodes.forEach(n => {
+        if (n === node) return;
+        const a = islandAssignments.get(n);
+        if (a && String(a.routeId) === pKey) existingInGroup = n;
       });
-      if (existingIsland !== null) {
-        conflictBadgeHtml = `<span class="stat-detail" style="color:#fbbf24;font-weight:700;font-size:10px;">${t('alreadyAssignedIslandBadge')} N${existingIsland}</span>`;
+      if (existingInGroup !== null) {
+        conflictBadgeHtml = `<span class="stat-detail" style="color:#fbbf24;font-weight:700;font-size:10px;">${t('alreadyAssignedIslandBadge')} ${miniGroup.id} (N${existingInGroup})</span>`;
       }
     } else if (oppositeFlankNodes.length) {
       const oppConflict = oppositeFlankNodes.find(n => {
@@ -2774,27 +2795,30 @@ function selectBossAttacker(node, playerName, routeId, attackerName) {
   const pKey = String(routeId);
   const { islandAssignments, bossAssignments } = computeBossAssignments();
 
-  // Restriction 1: Mini-Boss Islands (N37..N45) -> max 1 island fight per summoner
-  if (node >= 37 && node <= 45) {
+  // Restriction 1: Mini-Boss Islands -> max 1 fight per summoner WITHIN EACH GROUP (A: 37-39, B: 40-42, C: 43-45)
+  const miniGroup = getMiniIslandGroup(node);
+  if (miniGroup) {
     const conflicts = [];
-    islandAssignments.forEach((a, n) => {
-      if (n !== node && String(a.routeId) === pKey) {
+    miniGroup.nodes.forEach(n => {
+      if (n === node) return;
+      const a = islandAssignments.get(n);
+      if (a && String(a.routeId) === pKey) {
         const defName = data[n]?.defender;
         conflicts.push({ node: n, label: defName ? `N${n} (${defName})` : `N${n}` });
       }
     });
     if (conflicts.length) {
       const conflictList = conflicts.map(c => c.label).join(', ');
-      const msg = `⚠️ ${playerName} ${t('confirmReplaceIsland')} ${conflictList}.\n${t('islandLimitRule')}\n\n${t('confirmMovePrompt')} N${node}?`;
+      const msg = `⚠️ ${playerName} ${t('confirmReplaceIsland')} ${miniGroup.id}: ${conflictList}.\n${t('islandLimitRule')}\n\n${t('confirmMovePrompt')} N${node}?`;
       if (!confirm(msg)) return;
-      // Release previous manual override(s) for this player on other island nodes
-      for (let n = 37; n <= 45; n++) {
-        if (n === node) continue;
+      // Release previous manual override(s) for this player ONLY within the same group
+      miniGroup.nodes.forEach(n => {
+        if (n === node) return;
         const ov = customState.islandOverrides[n];
         if (ov && ov !== '__none__' && String(ov.routeId) === pKey) {
           delete customState.islandOverrides[n];
         }
-      }
+      });
     }
   }
 

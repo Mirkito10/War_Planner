@@ -1,4 +1,4 @@
-const CACHE_NAME = 'war-planner-v13';
+const CACHE_NAME = 'war-planner-v14';
 
 self.addEventListener('install', event => {
   self.skipWaiting();
