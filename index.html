@@ -12,8 +12,8 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="War Planner" />
     <link rel="apple-touch-icon" href="icon-192.png" />
-    <link rel="stylesheet" href="styles.css?v=24" />
-    <link rel="stylesheet" href="overrides.css?v=24" />
+    <link rel="stylesheet" href="styles.css?v=25" />
+    <link rel="stylesheet" href="overrides.css?v=25" />
     <script>
       // Force update of service workers to avoid stale cache locks
       if ('serviceWorker' in navigator) {
@@ -227,8 +227,12 @@
             <button class="chip" data-def-class="SCIENCE" data-i18n="sciClass">Científico</button>
             <button class="chip" data-def-class="MYSTIC" data-i18n="mysClass">Místico</button>
           </div>
-          <div class="popular-defenders-row">
-            <span class="wheel-title" data-i18n="popularDefs">Defensores Populares en Guerra:</span>
+          <div class="popular-defenders-row node-suggested-def-row" id="nodeSuggestedDefRow">
+            <span class="wheel-title" id="nodeSuggestedDefTitle" data-i18n="nodeTopDefs">🔥 Más usados en este nodo (CereBro):</span>
+            <div class="popular-chips" id="nodeSuggestedDefChips"></div>
+          </div>
+          <div class="popular-defenders-row" id="popularDefRow">
+            <span class="wheel-title" data-i18n="popularDefs">⭐ Defensores Meta en Guerra:</span>
             <div class="popular-chips" id="popularDefChips"></div>
           </div>
           <div class="all-champions-grid" id="allDefendersGrid"></div>
@@ -416,6 +420,6 @@
       </div>
     </div>
 
-    <script src="app.js?v=24"></script>
+    <script src="app.js?v=25"></script>
   </body>
 </html>

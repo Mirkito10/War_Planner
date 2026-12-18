@@ -60,7 +60,11 @@ const LANG = {
     searchMap: '🔍 Buscar nodo o campeón...',
     selectDefender: 'Seleccionar Defensor',
     currentDef: 'Actual:',
-    popularDefs: 'Defensores Populares en Guerra:',
+    popularDefs: '⭐ Defensores Meta en Guerra:',
+    nodeTopDefs: '🔥 Más usados en este nodo (CereBro):',
+    loadingNodeDefs: 'Consultando defensores frecuentes en CereBro...',
+    noNodeDefsData: 'Sin registros previos para este nodo en CereBro.',
+    alreadyPlacedTitle: 'Ya colocado en',
     allChamps: 'Todos los campeones',
     removeClass: 'Quitar defensor',
     cancel: 'Cancelar',
@@ -274,7 +278,11 @@ const LANG = {
     searchMap: '🔍 Search node or champion...',
     selectDefender: 'Select Defender',
     currentDef: 'Current:',
-    popularDefs: 'Popular War Defenders:',
+    popularDefs: '⭐ Top AW Meta Defenders:',
+    nodeTopDefs: '🔥 Most used on this node (CereBro):',
+    loadingNodeDefs: 'Loading frequent defenders from CereBro...',
+    noNodeDefsData: 'No recorded defenders for this node on CereBro.',
+    alreadyPlacedTitle: 'Already placed on',
     allChamps: 'All champions',
     removeClass: 'Remove defender',
     cancel: 'Cancel',
@@ -504,9 +512,18 @@ const CLASS_EMOJIS = {
 };
 
 const POPULAR_DEFENDERS = [
-  'Mojo', 'Mister Sinister', 'Domino', 'The Serpent', 'Maestro',
-  'Enchantress', 'Red Skull', 'Dust', 'Bullseye', 'Photon',
-  'Knull', 'Onslaught', 'Nick Fury', 'Absorbing Man', 'Baron Zemo'
+  // Cosmic
+  'The Serpent', 'Maestro', 'Thanos (Deathless)', 'Sersi', 'Hulkling', 'Knull',
+  // Mystic
+  'Enchantress', 'Kindred', 'Mojo', 'Madelyne Pryor', 'Absorbing Man', 'Rintrah',
+  // Mutant
+  'Onslaught', 'Jean Grey', 'Dust', 'Mister Sinister', 'Domino', 'Bishop',
+  // Skill
+  'Bullseye', 'Yelena Belova', 'Nick Fury', 'Attuma', 'Baron Zemo', 'Korg',
+  // Science
+  'Photon', 'High Evolutionary', 'Spider-Woman (Jessica Drew)', 'Count Nefaria', 'Lizard', 'Thing',
+  // Tech
+  'Arnim Zola', 'Red Skull', 'Peni Parker', 'Arcade', 'Shocker', 'Sentinel'
 ];
 
 // ─── MAP STRUCTURE ───
@@ -927,7 +944,7 @@ function getCerebroUrl(node, defender, attacker) {
 
 // ─── CEREBRO API FETCH & CLIENT CACHE ───
 const loadingNodes = new Set();
-const COUNTERS_CACHE_KEY = 'war-planner-counters-cache-v1';
+const COUNTERS_CACHE_KEY = 'war-planner-counters-cache-v2';
 const COUNTERS_CACHE_TTL_MS = 12 * 60 * 60 * 1000; // 12h
 let _countersMemCache = null;
 
@@ -1295,32 +1312,185 @@ function renderBoard() {
   });
 }
 
-// ─── DEFENDER PICKER MODAL ───
+// ─── DEFENDER PICKER MODAL (SMART NODE SUGGESTIONS + META DEFENDERS + DIVERSITY TAGS) ───
 let modalActiveNode = 1, currentDefClassFilter = 'ALL';
+let currentNodeDefenders = null; // null = loading, [] = empty, [{name, count}, ...] = loaded
+
+const NODE_DEFS_CACHE_KEY = 'war-planner-nodedefs-v1';
+const NODE_DEFS_TTL_MS = 12 * 60 * 60 * 1000;
+let _nodeDefsMemCache = null;
+
+function _loadNodeDefsCache() {
+  if (_nodeDefsMemCache) return _nodeDefsMemCache;
+  try {
+    _nodeDefsMemCache = JSON.parse(localStorage.getItem(NODE_DEFS_CACHE_KEY) || '{}') || {};
+  } catch {
+    _nodeDefsMemCache = {};
+  }
+  return _nodeDefsMemCache;
+}
+
+function getCachedNodeDefenders(mapType, node) {
+  const cache = _loadNodeDefsCache();
+  const entry = cache[`${mapType}:${node}`];
+  if (entry && Array.isArray(entry.d) && (Date.now() - entry.t) < NODE_DEFS_TTL_MS) {
+    return entry.d;
+  }
+  return null;
+}
+
+function setCachedNodeDefenders(mapType, node, list) {
+  if (!Array.isArray(list)) return;
+  const cache = _loadNodeDefsCache();
+  cache[`${mapType}:${node}`] = { t: Date.now(), d: list };
+  try {
+    localStorage.setItem(NODE_DEFS_CACHE_KEY, JSON.stringify(cache));
+  } catch {}
+}
+
+function getPlacedDefendersMap(excludeNode) {
+  const placed = new Map();
+  getAllMapNodes().forEach(n => {
+    if (n === excludeNode) return;
+    const def = data[n]?.defender;
+    if (!def) return;
+    const key = def.toLowerCase();
+    if (!placed.has(key)) placed.set(key, []);
+    placed.get(key).push(n);
+  });
+  return placed;
+}
+
+function renderDefenderSuggestionChips(cls, q) {
+  const ql = (q || '').trim().toLowerCase();
+  const placedMap = getPlacedDefendersMap(modalActiveNode);
+
+  // 1. Live Per-Node Suggestions from CereBro
+  const nodeRow = document.querySelector('#nodeSuggestedDefRow');
+  const nodeTitle = document.querySelector('#nodeSuggestedDefTitle');
+  const nodeChips = document.querySelector('#nodeSuggestedDefChips');
+  if (nodeTitle) {
+    nodeTitle.textContent = `${t('nodeTopDefs').replace(':', '')} · ${t('nodeLabel')} ${modalActiveNode}:`;
+  }
+
+  if (nodeRow && nodeChips) {
+    if (currentNodeDefenders === null) {
+      nodeRow.style.display = 'block';
+      nodeChips.innerHTML = `<span class="node-defs-loading"><span class="loading-spinner-sm"></span> ${t('loadingNodeDefs')}</span>`;
+    } else {
+      const filteredNodeDefs = currentNodeDefenders.filter(item => {
+        const ch = findChampion(item.name);
+        if (cls !== 'ALL' && ch && (ch.class || '').toUpperCase() !== cls) return false;
+        if (ql && !item.name.toLowerCase().includes(ql)) return false;
+        return true;
+      });
+      if (!filteredNodeDefs.length) {
+        if (!ql && cls === 'ALL') {
+          nodeRow.style.display = 'block';
+          nodeChips.innerHTML = `<span class="stat-detail">${t('noNodeDefsData')}</span>`;
+        } else {
+          nodeRow.style.display = 'none';
+        }
+      } else {
+        nodeRow.style.display = 'block';
+        nodeChips.innerHTML = filteredNodeDefs.slice(0, 12).map(item => {
+          const c = findChampion(item.name);
+          const usedNodes = placedMap.get(item.name.toLowerCase());
+          const usedBadge = usedNodes ? `<span class="pop-chip-used" title="${t('alreadyPlacedTitle')} N${usedNodes.join(', N')}">N${usedNodes[0]}</span>` : '';
+          return `
+            <button class="pop-chip ${usedNodes ? 'already-placed' : ''}" data-champ="${item.name.replace(/"/g, '&quot;')}">
+              <img class="pop-chip-img" src="${c?.image || ''}" alt=""/>
+              <span>${item.name}</span>
+              <span class="pop-chip-count">${item.count}x</span>
+              ${usedBadge}
+            </button>`;
+        }).join('');
+        nodeChips.querySelectorAll('.pop-chip').forEach(btn => {
+          btn.onclick = () => assignDefenderToNode(modalActiveNode, btn.dataset.champ);
+        });
+      }
+    }
+  }
+
+  // 2. Upgraded Meta AW Defenders (filtered by Class & Search, with Diversity badge)
+  const popRow = document.querySelector('#popularDefRow');
+  const pop = document.querySelector('#popularDefChips');
+  if (pop) {
+    const nodeDefNames = new Set((currentNodeDefenders || []).slice(0, 12).map(x => x.name.toLowerCase()));
+    const filteredMeta = POPULAR_DEFENDERS.filter(name => {
+      const c = findChampion(name);
+      if (cls !== 'ALL' && (!c || (c.class || '').toUpperCase() !== cls)) return false;
+      if (ql && !name.toLowerCase().includes(ql)) return false;
+      // Avoid duplicating exact same champ already shown in top node suggestions when viewing ALL without search
+      if (!ql && cls === 'ALL' && nodeDefNames.has(name.toLowerCase())) return false;
+      return true;
+    });
+
+    if (!filteredMeta.length) {
+      if (popRow) popRow.style.display = 'none';
+    } else {
+      if (popRow) popRow.style.display = 'block';
+      const limit = cls === 'ALL' && !ql ? 18 : 36;
+      pop.innerHTML = filteredMeta.slice(0, limit).map(n => {
+        const c = findChampion(n);
+        const usedNodes = placedMap.get(n.toLowerCase());
+        const usedBadge = usedNodes ? `<span class="pop-chip-used" title="${t('alreadyPlacedTitle')} N${usedNodes.join(', N')}">N${usedNodes[0]}</span>` : '';
+        return `
+          <button class="pop-chip ${usedNodes ? 'already-placed' : ''}" data-champ="${n.replace(/"/g, '&quot;')}">
+            <img class="pop-chip-img" src="${c?.image || ''}" alt=""/>
+            <span>${n}</span>
+            ${usedBadge}
+          </button>`;
+      }).join('');
+      pop.querySelectorAll('.pop-chip').forEach(btn => {
+        btn.onclick = () => assignDefenderToNode(modalActiveNode, btn.dataset.champ);
+      });
+    }
+  }
+}
+
+async function fetchNodeDefendersForModal(node) {
+  const mapSnap = currentMap;
+  const cached = getCachedNodeDefenders(mapSnap, node);
+  if (cached) {
+    currentNodeDefenders = cached;
+    renderDefenderSuggestionChips(currentDefClassFilter, document.querySelector('#defSearchInput')?.value || '');
+    return;
+  }
+  currentNodeDefenders = null;
+  renderDefenderSuggestionChips(currentDefClassFilter, document.querySelector('#defSearchInput')?.value || '');
+  try {
+    const res = await fetch(`/api/node-defenders?node=${node}&map=${mapSnap}`, { credentials: 'omit' });
+    const list = await res.json();
+    if (Array.isArray(list)) {
+      setCachedNodeDefenders(mapSnap, node, list);
+      if (modalActiveNode === node && currentMap === mapSnap) {
+        currentNodeDefenders = list;
+        renderDefenderSuggestionChips(currentDefClassFilter, document.querySelector('#defSearchInput')?.value || '');
+      }
+    } else if (modalActiveNode === node) {
+      currentNodeDefenders = [];
+      renderDefenderSuggestionChips(currentDefClassFilter, document.querySelector('#defSearchInput')?.value || '');
+    }
+  } catch {
+    if (modalActiveNode === node) {
+      currentNodeDefenders = [];
+      renderDefenderSuggestionChips(currentDefClassFilter, document.querySelector('#defSearchInput')?.value || '');
+    }
+  }
+}
 
 function openDefenderPickerModal(node) {
   modalActiveNode = node;
   document.querySelector('#defModalSubtitle').textContent = `${t('nodeLabel')} ${node}`;
   document.querySelector('#defModalTitle').textContent = `${t('selectDefender')} (${t('currentDef')} ${data[node]?.defender || '—'})`;
 
-  const pop = document.querySelector('#popularDefChips');
-  pop.innerHTML = POPULAR_DEFENDERS.map(n => {
-    const c = findChampion(n);
-    return `
-      <button class="pop-chip" data-champ="${n}">
-        <img class="pop-chip-img" src="${c?.image || ''}" alt=""/>
-        <span>${n}</span>
-      </button>`;
-  }).join('');
-  pop.querySelectorAll('.pop-chip').forEach(btn => {
-    btn.onclick = () => assignDefenderToNode(modalActiveNode, btn.dataset.champ);
-  });
-
   const searchInp = document.querySelector('#defSearchInput');
   searchInp.value = '';
   currentDefClassFilter = 'ALL';
   document.querySelectorAll('#defClassChips .chip').forEach(c => c.classList.toggle('active', c.dataset.defClass === 'ALL'));
   renderDefGrid('ALL', '');
+  fetchNodeDefendersForModal(node);
   document.querySelector('#defenderPickerModal').style.display = 'flex';
   setTimeout(() => searchInp.focus(), 50);
 }
@@ -1334,17 +1504,24 @@ function getFilteredDefenders(cls, q) {
 }
 
 function renderDefGrid(cls, q) {
+  renderDefenderSuggestionChips(cls, q);
   const grid = document.querySelector('#allDefendersGrid');
   const f = getFilteredDefenders(cls, q);
   const cn = CLASS_NAMES();
+  const placedMap = getPlacedDefendersMap(modalActiveNode);
   grid.innerHTML = f.slice(0, 100).map(c => {
     const cl = (c.class || 'COSMIC').toLowerCase();
+    const usedNodes = placedMap.get(c.name.toLowerCase());
+    const usedBadge = usedNodes ? `<span class="champ-grid-used" title="${t('alreadyPlacedTitle')} N${usedNodes.join(', N')}">N${usedNodes[0]}</span>` : '';
     return `
-      <div class="champ-grid-card" data-champ="${c.name}">
+      <div class="champ-grid-card ${usedNodes ? 'already-placed' : ''}" data-champ="${c.name.replace(/"/g, '&quot;')}">
         <img class="champ-grid-avatar" src="${c.image}" alt=""/>
         <div>
           <span class="champ-grid-name">${c.name}</span>
-          <span class="class-tag ${cl}" style="font-size:8px;padding:1px 4px;">${cn[c.class] || ''}</span>
+          <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-top:2px;">
+            <span class="class-tag ${cl}" style="font-size:8px;padding:1px 4px;">${cn[c.class] || ''}</span>
+            ${usedBadge}
+          </div>
         </div>
       </div>`;
   }).join('') || '<p class="stat-detail" style="grid-column:1/-1;padding:12px;">—</p>';
@@ -3905,7 +4082,7 @@ async function init() {
   document.querySelector('#mapVariantNote').textContent = currentMap === 'BIG_THING' ? LANG[currentLang].bigThingNote : LANG[currentLang].standardNote;
   updateToolbarTabsForMap();
 
-  const CHAMPS_CACHE_KEY = 'war-planner-champs-cache-v1';
+  const CHAMPS_CACHE_KEY = 'war-planner-champs-cache-v2';
   let loadedFromCache = false;
   try {
     const rawCached = JSON.parse(localStorage.getItem(CHAMPS_CACHE_KEY) || 'null');

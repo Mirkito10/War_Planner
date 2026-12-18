@@ -134,6 +134,17 @@ class handler(BaseHTTPRequestHandler):
                     return self._send_json(res, 200, cc, {'Vercel-CDN-Cache-Control': 'public, s-maxage=86400, stale-while-revalidate=604800'})
                 return self._send_json(res, 200, 'no-store')
 
+            if route == 'node-defenders':
+                if 'node' not in query:
+                    return self._send_json({'error': 'Missing node parameter'}, 400)
+                node = int(query['node'][0])
+                map_type = query.get('map', ['STANDARD'])[0].upper()
+                res, ok = core.node_defenders(node, map_type)
+                if ok:
+                    cc = 'public, max-age=3600, s-maxage=86400, stale-while-revalidate=604800'
+                    return self._send_json(res, 200, cc, {'Vercel-CDN-Cache-Control': 'public, s-maxage=86400, stale-while-revalidate=604800'})
+                return self._send_json(res, 200, 'no-store')
+
             if route == 'img':
                 if 'url' not in query:
                     return self._send_json({'error': 'Missing url parameter'}, 400)

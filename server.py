@@ -155,6 +155,12 @@ class Handler(SimpleHTTPRequestHandler):
                 map_type = q.get('map', ['STANDARD'])[0].upper()
                 res, _ = core.counters(node, defender, map_type)
                 return self.api(res)
+            if p.path == '/api/node-defenders':
+                q = parse_qs(p.query)
+                node = int(q['node'][0])
+                map_type = q.get('map', ['STANDARD'])[0].upper()
+                res, _ = core.node_defenders(node, map_type)
+                return self.api(res)
             if p.path == '/api/img':
                 q = parse_qs(p.query)
                 img_url = q['url'][0]

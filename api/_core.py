@@ -3,6 +3,7 @@ from urllib.parse import urlparse, urlencode
 from urllib.request import Request, urlopen
 from html.parser import HTMLParser
 from pathlib import Path
+import html as html_mod
 import os, json, re, time, hashlib, hmac, gzip, zlib, threading, tempfile
 
 IS_VERCEL = bool(os.environ.get('VERCEL') or os.environ.get('VERCEL_ENV'))
@@ -38,7 +39,7 @@ MAP_URLS = {
 }
 
 HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
     'Accept-Encoding': 'gzip, deflate',
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
 }
@@ -65,9 +66,9 @@ def verify_auth_token(token):
         return False
 
 
-def fetch_until_marker(url, stop_marker='</tbody>', retries=1, timeout=14):
+def fetch_until_marker(url, stop_marker='</main>', retries=1, timeout=14):
     """Streaming HTTP fetch with incremental gzip/deflate decompression.
-    Stops reading as soon as `stop_marker` appears, skipping ~15MB of trailing Next.js payload.
+    Stops reading as soon as `stop_marker` appears to avoid downloading trailing RSC payloads.
     """
     for attempt in range(retries + 1):
         try:
@@ -139,26 +140,81 @@ def fetch_bytes(url, retries=1, timeout=12):
             time.sleep(0.25)
 
 
+def _slug_from_champ(name, portrait_url=''):
+    m = re.search(r'/([^/]+)_primary\.(?:png|webp|jpg)$', portrait_url or '')
+    if m:
+        return m.group(1)
+    return re.sub(r'[^a-z0-9]+', '_', (name or '').lower()).strip('_')
+
+
+def parse_champions_from_html(raw):
+    """Extrae la lista de campeones del esquema Next.js actual (y fallback al anterior)."""
+    rows = []
+
+    # 1. Nuevo esquema CereBro War Archive: \"champions\":[{\"id\":476,\"name\":\"...\",\"class\":\"...\",\"portraitUrl\":\"...\"}]
+    marker = '\\"champions\\":['
+    idx = raw.find(marker)
+    if idx != -1:
+        start = idx + len(marker) - 1
+        end = raw.find('}]', start)
+        if end != -1:
+            try:
+                chunk = raw[start:end + 2].replace('\\"', '"')
+                arr = json.loads(chunk)
+                for item in arr:
+                    if isinstance(item, dict) and item.get('name') and item.get('class'):
+                        img = item.get('portraitUrl') or ''
+                        rows.append({
+                            'id': int(item.get('id', 0)),
+                            'name': item['name'],
+                            'slug': item.get('slug') or _slug_from_champ(item['name'], img),
+                            'image': img,
+                            'class': str(item['class']).upper()
+                        })
+            except Exception:
+                pass
+
+    # 2. Regex fallback para el nuevo esquema
+    if not rows:
+        pat_new = r'\{\\"id\\":(\d+),\\"name\\":\\"([^\\"]+)\\",\\"class\\":\\"([^\\"]+)\\",\\"portraitUrl\\":\\"([^\\"]+)\\"\}'
+        for i, n, c, img in re.findall(pat_new, raw):
+            rows.append({
+                'id': int(i),
+                'name': n,
+                'slug': _slug_from_champ(n, img),
+                'image': img,
+                'class': c.upper()
+            })
+
+    # 3. Fallback esquema antiguo (por compatibilidad)
+    if not rows:
+        pat_old = r'\{\\\"id\\\":(\d+),(?:\\\"gameId\\\":\\\"[^\\]+\\\",)?\\\"name\\\":\\\"([^\\]+)\\\",\\\"slug\\\":\\\"([^\\]+)\\\",\\\"images\\\":\{.*?\\\"p_64\\\":\\\"([^\\]+)\\\".*?\\\"class\\\":\\\"([^\\]+)\\\"'
+        for i, n, s, img, c in re.findall(pat_old, raw):
+            rows.append({'id': int(i), 'name': n, 'slug': s, 'image': img, 'class': c.upper()})
+
+    # Deduplicate by id (fallback to lowercase name)
+    dedup = {}
+    for x in rows:
+        key = x['id'] if x['id'] else x['name'].lower()
+        dedup[key] = x
+    return sorted(dedup.values(), key=lambda x: x['name'].lower())
+
+
 def champions():
     """Obtiene la lista completa de campeones MCOC desde CereBro."""
-    cache = CACHE / 'champions.json'
+    cache = CACHE / 'v2_champions.json'
     if cache.exists() and time.time() - cache.stat().st_mtime < 86400:
         try:
             data = json.loads(cache.read_text(encoding='utf-8'))
-            if data and len(data) > 0 and 'class' in data[0]:
+            if data and len(data) > 50 and 'class' in data[0]:
                 return data, True
         except Exception:
             pass
 
-    pattern = r'\{\\\"id\\\":(\d+),(?:\\\"gameId\\\":\\\"[^\\]+\\\",)?\\\"name\\\":\\\"([^\\]+)\\\",\\\"slug\\\":\\\"([^\\]+)\\\",\\\"images\\\":\{.*?\\\"p_64\\\":\\\"([^\\]+)\\\".*?\\\"class\\\":\\\"([^\\]+)\\\"'
     try:
         with CEREBRO_SEMAPHORE:
             raw = fetch(MAP_URLS['STANDARD'])
-        rows = [
-            {'id': int(i), 'name': n, 'slug': s, 'image': img, 'class': c}
-            for i, n, s, img, c in re.findall(pattern, raw)
-        ]
-        rows = list({x['id']: x for x in rows}.values())
+        rows = parse_champions_from_html(raw)
         if rows:
             try:
                 cache.write_text(json.dumps(rows, ensure_ascii=False), encoding='utf-8')
@@ -167,16 +223,17 @@ def champions():
             return rows, True
     except Exception as e:
         print(f"[WARN] Error consultando campeones de CereBro: {e}")
-        if cache.exists():
-            try:
-                return json.loads(cache.read_text(encoding='utf-8')), False
-            except Exception:
-                pass
+        for fallback_cache in (cache, CACHE / 'champions.json'):
+            if fallback_cache.exists():
+                try:
+                    return json.loads(fallback_cache.read_text(encoding='utf-8')), False
+                except Exception:
+                    pass
     return [], False
 
 
-class Rows(HTMLParser):
-    """Parseador HTML para la tabla de peleas de CereBro: TD4=atacante, TD5=defensor, TD6=preluchas."""
+class LegacyTableRows(HTMLParser):
+    """Parseador HTML legacy para tabla <tbody> (fallback)."""
     def __init__(self):
         super().__init__()
         self.in_tr = 0
@@ -209,46 +266,129 @@ class Rows(HTMLParser):
             self.in_tr -= 1
 
 
+_RE_ARCHIVE_LI = re.compile(r'<li[^>]*class="[^"]*archive_result[^"]*"[^>]*>(.*?)</li>', re.S)
+_RE_BRIEFING_NAMES = re.compile(r'<div[^>]*class="[^"]*briefing_names[^"]*"[^>]*>(.*?)</div>', re.S)
+_RE_STRONG = re.compile(r'<strong[^>]*>(.*?)</strong>', re.S)
+_RE_PREFIGHT_SPAN = re.compile(r'<span[^>]*class="[^"]*videos_prefight[^"]*"[^>]*>(.*?)</span>\s*(?=<span[^>]*class="[^"]*videos_|</div>)', re.S)
+_RE_PREFIGHT_START = re.compile(r'<span[^>]*class="[^"]*videos_prefight[^"]*"[^>]*>', re.S)
+_RE_SR_ONLY = re.compile(r'<span[^>]*class="[^"]*sr-only[^"]*"[^>]*>.*?</span>', re.S)
+_RE_TAGS = re.compile(r'<[^>]+>')
+
+
+def _extract_prefights_from_li(li_html):
+    """Extrae nombres de campeones prefight de cada <span class="videos_prefight...">."""
+    found = []
+    pos = 0
+    while True:
+        m = _RE_PREFIGHT_START.search(li_html, pos)
+        if not m:
+            break
+        # Walk nested <span> tags cleanly until the matching closing </span>
+        start = m.end()
+        depth = 1
+        cursor = start
+        end = -1
+        for tm in re.finditer(r'<(/?)span\b[^>]*>', li_html[start:], re.I):
+            if tm.group(1) == '/':
+                depth -= 1
+                if depth == 0:
+                    end = start + tm.start()
+                    pos = start + tm.end()
+                    break
+            else:
+                depth += 1
+        if end == -1:
+            break
+        inner = li_html[start:end]
+        inner = _RE_SR_ONLY.sub('', inner)
+        text = html_mod.unescape(_RE_TAGS.sub('', inner)).strip()
+        if text:
+            found.append(text)
+    return found
+
+
+def parse_archive_items(raw_html):
+    """Parsea los cards <li class="archive_result..."> del nuevo CereBro War Archive.
+    Retorna lista de dicts: {'attacker': str, 'defender': str, 'prefights': [str, ...]}.
+    """
+    main_start = raw_html.find('<main')
+    if main_start != -1:
+        main_end = raw_html.find('</main>', main_start)
+        scope = raw_html[main_start:main_end + 7] if main_end != -1 else raw_html[main_start:]
+    else:
+        scope = raw_html
+
+    items = []
+    for li_m in _RE_ARCHIVE_LI.finditer(scope):
+        li_html = li_m.group(1)
+        nm = _RE_BRIEFING_NAMES.search(li_html)
+        if not nm:
+            continue
+        strongs = _RE_STRONG.findall(nm.group(1))
+        if len(strongs) < 2:
+            continue
+        attacker = html_mod.unescape(_RE_TAGS.sub('', strongs[0])).strip()
+        defender = html_mod.unescape(_RE_TAGS.sub('', strongs[1])).strip()
+        if not attacker or not defender:
+            continue
+        pfs = _extract_prefights_from_li(li_html) if 'videos_prefight' in li_html else []
+        items.append({'attacker': attacker, 'defender': defender, 'prefights': pfs})
+    return items
+
+
 def parse_fight_rows(raw_html, target_defender):
-    """Parsea el HTML de CereBro (solo <tbody>) y extrae conteos de atacantes y preluchas."""
+    """Parsea el HTML de CereBro (nuevo War Archive + fallback legacy <tbody>) y extrae conteos de atacantes y preluchas."""
+    counts = {}
+    prefights = {}
+    target_lower = (target_defender or '').strip().lower()
+
+    archive_items = parse_archive_items(raw_html)
+    if archive_items:
+        for it in archive_items:
+            if target_lower and it['defender'].lower() != target_lower:
+                continue
+            atk = it['attacker']
+            counts[atk] = counts.get(atk, 0) + 1
+            for pf in it['prefights']:
+                if atk not in prefights:
+                    prefights[atk] = {}
+                prefights[atk][pf] = prefights[atk].get(pf, 0) + 1
+        return counts, prefights
+
+    # Fallback: legacy <tbody> table parser
     start = raw_html.find('<tbody')
     if start != -1:
         end = raw_html.find('</tbody>', start)
         snippet = raw_html[start:end + 8] if end != -1 else raw_html[start:]
-    else:
-        snippet = raw_html
-
-    parser = Rows()
-    parser.feed(snippet)
-    counts = {}
-    prefights = {}
-    for row in parser.rows:
-        atk_list = row.get(4, [])
-        def_list = row.get(5, [])
-        pre_list = row.get(6, [])
-        if not atk_list or not def_list:
-            continue
-        attacker = atk_list[0]
-        found_def = def_list[0]
-        if found_def.lower() != target_defender.lower():
-            continue
-        counts[attacker] = counts.get(attacker, 0) + 1
-        if pre_list:
-            if attacker not in prefights:
-                prefights[attacker] = {}
-            for pf in pre_list:
-                prefights[attacker][pf] = prefights[attacker].get(pf, 0) + 1
+        parser = LegacyTableRows()
+        parser.feed(snippet)
+        for row in parser.rows:
+            atk_list = row.get(4, [])
+            def_list = row.get(5, [])
+            pre_list = row.get(6, [])
+            if not atk_list or not def_list:
+                continue
+            attacker = atk_list[0]
+            found_def = def_list[0]
+            if target_lower and found_def.lower() != target_lower:
+                continue
+            counts[attacker] = counts.get(attacker, 0) + 1
+            if pre_list:
+                if attacker not in prefights:
+                    prefights[attacker] = {}
+                for pf in pre_list:
+                    prefights[attacker][pf] = prefights[attacker].get(pf, 0) + 1
     return counts, prefights
 
 
 def counters(node, defender, map_type='STANDARD'):
     """Busca counters para un defensor en un nodo especifico en CereBro.
-    Usa streaming hasta </tbody> en 1 sola peticion para maxima velocidad.
+    Usa streaming hasta </main> en 1 sola peticion para maxima velocidad.
     Retorna (result_list, fetch_success).
     """
     key = re.sub(r'[^a-z0-9]+', '_', defender.lower()).strip('_')
     map_prefix = 'bt' if map_type == 'BIG_THING' else 'std'
-    cache_file = CACHE / f'v2_{map_prefix}_n{node}_{key}.json'
+    cache_file = CACHE / f'v3_{map_prefix}_n{node}_{key}.json'
     if cache_file.exists() and time.time() - cache_file.stat().st_mtime < 604800:
         try:
             data = json.loads(cache_file.read_text(encoding='utf-8'))
@@ -265,7 +405,7 @@ def counters(node, defender, map_type='STANDARD'):
     fetch_success = False
     try:
         with CEREBRO_SEMAPHORE:
-            raw = fetch_until_marker(url, stop_marker='</tbody>', retries=1, timeout=14)
+            raw = fetch_until_marker(url, stop_marker='</main>', retries=1, timeout=14)
         counts, prefights = parse_fight_rows(raw, defender)
         fetch_success = True
     except Exception as e:
@@ -278,6 +418,54 @@ def counters(node, defender, map_type='STANDARD'):
             pf_sorted = sorted(prefights[name].items(), key=lambda x: -x[1])
             entry['prefights'] = [{'name': pn, 'count': pc} for pn, pc in pf_sorted]
         result.append(entry)
+
+    if fetch_success:
+        try:
+            cache_file.write_text(json.dumps(result, ensure_ascii=False), encoding='utf-8')
+        except Exception:
+            pass
+    elif cache_file.exists():
+        try:
+            return json.loads(cache_file.read_text(encoding='utf-8')), False
+        except Exception:
+            pass
+
+    return result, fetch_success
+
+
+def node_defenders(node, map_type='STANDARD'):
+    """Obtiene los defensores mas colocados en un nodo especifico segun peleas reales en CereBro.
+    Retorna (result_list, fetch_success) con [{name, count}, ...].
+    """
+    map_prefix = 'bt' if map_type == 'BIG_THING' else 'std'
+    cache_file = CACHE / f'v3_nodedefs_{map_prefix}_n{node}.json'
+    if cache_file.exists() and time.time() - cache_file.stat().st_mtime < 604800:
+        try:
+            data = json.loads(cache_file.read_text(encoding='utf-8'))
+            if data is not None:
+                return data, True
+        except Exception:
+            pass
+
+    base_url = MAP_URLS.get(map_type, MAP_URLS['STANDARD'])
+    url = base_url + '&' + urlencode({'node': node})
+
+    def_counts = {}
+    fetch_success = False
+    try:
+        with CEREBRO_SEMAPHORE:
+            raw = fetch_until_marker(url, stop_marker='</main>', retries=1, timeout=14)
+        for it in parse_archive_items(raw):
+            d = it['defender']
+            def_counts[d] = def_counts.get(d, 0) + 1
+        fetch_success = True
+    except Exception as e:
+        print(f"[WARN] Error consultando defensores frecuentes para nodo {node}: {e}")
+
+    result = [
+        {'name': name, 'count': cnt}
+        for name, cnt in sorted(def_counts.items(), key=lambda x: (-x[1], x[0]))[:16]
+    ]
 
     if fetch_success:
         try:
